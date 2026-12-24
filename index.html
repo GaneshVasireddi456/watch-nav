@@ -34,8 +34,9 @@ a{color:var(--go)}
   <h1>Watch Nav</h1>
   <section aria-live="polite">
     <p id="watch">Watch not connected</p>
-    <p id="watchHelp" class="soft">Close Nothing X and FMC Companion first, then connect.</p>
+    <p id="watchHelp" class="soft">Close Nothing X and FMC Companion. In iPhone Settings, Bluetooth, the watch must say Not Connected.</p>
     <button id="connect" class="go">Connect watch</button>
+    <button id="connectAll">Watch not in the list? Show all devices</button>
   </section>
   <section id="plan">
     <form id="search" class="row">
@@ -62,7 +63,7 @@ a{color:var(--go)}
     <button id="stop">Stop</button>
   </section>
   <p id="msg" class="bad" role="alert"></p>
-  <p class="soft">Version 2. Keep this page open with the screen on. It stops when the iPhone locks. Follow the road and its signs first.</p>
+  <p class="soft">Version 3. Keep this page open with the screen on. It stops when the iPhone locks. Follow the road and its signs first.</p>
   <p class="soft">Places by <a href="https://photon.komoot.io">Photon</a>, routes by <a href="https://routing.openstreetmap.de/about.html">FOSSGIS OSRM</a>, map data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors. <a href="https://www.openstreetmap.org/fixthemap">Fix the map</a>. Your start and destination go to these services. Bluetooth devices nearby could read the turns sent to the watch.</p>
 </main>
 <script>
@@ -148,10 +149,12 @@ class Watch {
   device = null; up = false; onMessage = () => {}; onDown = () => {};
   chain = Promise.resolve();
 
-  async pick() {
+  async pick(all) {
     const optionalServices = [CMD, ...SHELLS, ...DATAS];
     let d;
-    try { d = await navigator.bluetooth.requestDevice({filters:[{namePrefix:"CMF Watch"}], optionalServices}); }
+    // by service too: a watch the phone already knows may come without its name
+    const wanted = all ? {acceptAllDevices:true} : {filters:[{namePrefix:"CMF"}, ...optionalServices.map(s => ({services:[s]}))]};
+    try { d = await navigator.bluetooth.requestDevice({...wanted, optionalServices}); }
     catch (e) {
       if (cancelled(e)) throw e;
       try { d = await navigator.bluetooth.requestDevice({acceptAllDevices:true, optionalServices}); }
@@ -368,7 +371,7 @@ const minutes = s => { const m = Math.ceil(s / 60); return m < 60 ? `${m} min` :
 function showWatch(text, help, button) {
   if ($("watch").textContent !== text) $("watch").textContent = text;
   $("watchHelp").textContent = help || ""; $("watchHelp").hidden = !help;
-  $("connect").hidden = !button;
+  $("connect").hidden = $("connectAll").hidden = !button;
 }
 function watchGPS() {
   if (gps !== null || !navigator.geolocation) return;
@@ -516,20 +519,22 @@ setInterval(() => {
   draw();
 }, 1000);
 
-$("connect").onclick = async () => {
+const connect = async all => {
   say("");
   if (!navigator.bluetooth) return say("This browser cannot use Bluetooth. Open this page in the Bluefy app.");
   try {
-    if (!watch.device) { await watch.pick(); }
+    if (!watch.device) { await watch.pick(all); }
     await link();
     showWatch("Watch connected", "On the watch, open Apps, then Vela Nav.", false);
   } catch (e) {
     try { watch.device?.gatt.disconnect(); } catch {}
     watch.device = null; // the next tap picks again
-    showWatch("Watch not connected", "Close Nothing X and FMC Companion first, then connect.", true);
+    showWatch("Watch not connected", "Close Nothing X and FMC Companion. In iPhone Settings, Bluetooth, the watch must say Not Connected.", true);
     if (!cancelled(e)) say(`Could not connect. ${reason(e)}`);
   }
 };
+$("connect").onclick = () => connect(false);
+$("connectAll").onclick = () => connect(true);
 $("search").onsubmit = e => { e.preventDefault(); const q = $("q").value.trim(); $("q").blur(); watchGPS(); if (q) search(q); };
 document.querySelectorAll(".mode").forEach(b => b.onclick = () => {
   mode = b.dataset.mode; document.querySelectorAll(".mode").forEach(x => x.setAttribute("aria-pressed", x === b));
