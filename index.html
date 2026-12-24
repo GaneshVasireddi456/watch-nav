@@ -27,6 +27,7 @@ button:focus-visible,input:focus-visible{outline:3px solid var(--go);outline-off
 #dist{font-size:52px;font-weight:700;line-height:1.05;font-variant-numeric:tabular-nums}
 #turn{font-size:22px;font-weight:600}
 a{color:var(--go)}
+#black{position:fixed;inset:0;z-index:9;background:#000;color:#3a3a3a;display:grid;place-items:center;text-align:center;padding:32px;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
 </style>
 </head>
 <body>
@@ -60,12 +61,14 @@ a{color:var(--go)}
     <p id="dist"></p>
     <p id="road"></p>
     <p id="left" class="soft"></p>
+    <button id="dark" class="go">Black screen for pocket</button>
     <button id="stop">Stop</button>
   </section>
   <p id="msg" class="bad" role="alert"></p>
-  <p class="soft">Version 3. Keep this page open with the screen on. It stops when the iPhone locks. Follow the road and its signs first.</p>
+  <p class="soft">Version 4. Keep this page open with the screen on. It stops when the iPhone locks. Follow the road and its signs first.</p>
   <p class="soft">Places by <a href="https://photon.komoot.io">Photon</a>, routes by <a href="https://routing.openstreetmap.de/about.html">FOSSGIS OSRM</a>, map data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors. <a href="https://www.openstreetmap.org/fixthemap">Fix the map</a>. Your start and destination go to these services. Bluetooth devices nearby could read the turns sent to the watch.</p>
 </main>
+<div id="black" hidden><p id="blackText">Hold for 2 seconds to show the page</p></div>
 <script>
 "use strict";
 // Turn-by-turn directions from a Web Bluetooth browser (Bluefy on iPhone) to the Vela Nav app on a CMF Watch Pro 2.
@@ -452,6 +455,7 @@ function begin(pretend) {
   keepAwake(); draw();
 }
 function finish() {
+  dark(false);
   planNo++; going = false; demo = null; route = null; dest = null; needAll = true;
   $("plan").hidden = false; $("guide").hidden = true; $("ready").hidden = true; $("q").value = "";
 }
@@ -468,6 +472,15 @@ async function reroute() {
   rerouteAt = Date.now();
   try { const r = await plan(); if (r && going) { route = r; needAll = true; } } catch {} // offline: again in 15 s
 }
+
+/* the phone must stay awake, so a black page that ignores pocket touches stands in for a locked one */
+let hold = 0;
+function dark(on) { $("black").hidden = !on; document.body.style.overflow = on ? "hidden" : ""; if (on) { keepAwake(); $("blackText").hidden = false; setTimeout(() => { $("blackText").hidden = true; }, 5000); } }
+$("dark").onclick = () => dark(true);
+$("black").addEventListener("pointerdown", () => { clearTimeout(hold); $("blackText").hidden = false; hold = setTimeout(() => dark(false), 2000); });
+for (const e of ["pointerup", "pointercancel", "pointerleave"]) $("black").addEventListener(e, () => { clearTimeout(hold); setTimeout(() => { $("blackText").hidden = true; }, 1500); });
+$("black").addEventListener("touchmove", e => e.preventDefault(), {passive:false});
+$("black").addEventListener("contextmenu", e => e.preventDefault());
 
 /* what the watch is owed: everything after it asks or the route changes, else the newest state */
 async function feed() {
