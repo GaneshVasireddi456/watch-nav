@@ -52,7 +52,9 @@ a{color:var(--go)}
     <div id="results"></div>
     <div id="ready" hidden style="display:grid;gap:12px">
       <p id="summary"></p>
-      <button id="start" class="go">Start</button>
+      <button id="sendRoute" class="go">Send to watch, then lock the phone</button>
+      <p id="sent" class="soft" role="status">Needs the Route Nav app open on the watch. The watch follows the route with its own GPS.</p>
+      <button id="start">Start with the phone awake (Vela Nav)</button>
       <button id="demo">Try it without moving</button>
     </div>
   </section>
@@ -65,7 +67,7 @@ a{color:var(--go)}
     <button id="stop">Stop</button>
   </section>
   <p id="msg" class="bad" role="alert"></p>
-  <p class="soft">Version 4. Keep this page open with the screen on. It stops when the iPhone locks. Follow the road and its signs first.</p>
+  <p class="soft">Version 5. With Vela Nav, keep this page open and the screen on. With Route Nav, lock the phone once the route is saved. Follow the road and its signs first.</p>
   <p class="soft">Places by <a href="https://photon.komoot.io">Photon</a>, routes by <a href="https://routing.openstreetmap.de/about.html">FOSSGIS OSRM</a>, map data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors. <a href="https://www.openstreetmap.org/fixthemap">Fix the map</a>. Your start and destination go to these services. Bluetooth devices nearby could read the turns sent to the watch.</p>
 </main>
 <div id="black" hidden><p id="blackText">Hold for 2 seconds to show the page</p></div>
@@ -362,6 +364,52 @@ class Encoder {
   }
 }
 
+/* ---- a whole route for Route Nav, which follows it with the watch's GPS (route.rs has the layout) ---- */
+const FILE_MAX = 4096, POINTS_MAX = 700, TURNS_MAX = 120;
+/** Points to keep so the line stays within `tol` metres; `must` are always kept. */
+function thin(p, must, tol) {
+  const keep = new Set(must), stack = must.slice(1).map((b, i) => [must[i], b]);
+  while (stack.length) {
+    const [a, b] = stack.pop(), dx = p[b][0] - p[a][0], dy = p[b][1] - p[a][1], l2 = dx * dx + dy * dy;
+    let far = 0, at = -1;
+    for (let i = a + 1; i < b; i++) {
+      const f = l2 ? Math.min(1, Math.max(0, ((p[i][0] - p[a][0]) * dx + (p[i][1] - p[a][1]) * dy) / l2)) : 0;
+      const d = Math.hypot(p[i][0] - p[a][0] - dx * f, p[i][1] - p[a][1] - dy * f);
+      if (d > far) { far = d; at = i; }
+    }
+    if (far > tol) { keep.add(at); stack.push([a, at], [at, b]); }
+  }
+  return [...keep].sort((a, b) => a - b);
+}
+function packRoute(r, mode) {
+  if (r.turns.length > TURNS_MAX) throw new Error("This route has too many turns for the watch. Choose a place on the way first.");
+  const last = r.p.length - 1;
+  // a turn sits on the point nearest to it along the line
+  const at = r.turns.map(t => { let k = 0; r.cum.forEach((c, i) => { if (Math.abs(c - t.at) < Math.abs(r.cum[k] - t.at)) k = i; }); return k; });
+  at[at.length - 1] = last;
+  const must = [...new Set([0, ...at, last])].sort((a, b) => a - b);
+  const names = [], turns = [], seen = new Map();
+  let size = 0;
+  for (const t of r.turns) {
+    const n = new TextEncoder().encode(latin(t.road.replace(/^Exit \d+\s+/, "")).slice(0, r.turns.length > 60 ? 16 : 28));
+    const key = n.join();
+    if (!seen.has(key)) { seen.set(key, size); names.push(...n); size += n.length; }
+    const exit = +(/^Exit (\d+)/.exec(t.road)?.[1] ?? 0);
+    turns.push([t.m, Math.min(exit, 9), ...le(seen.get(key), 2), n.length, 0]);
+  }
+  const room = Math.min(POINTS_MAX, Math.floor((FILE_MAX - 24 - 8 * turns.length - size) / 4));
+  let tol = 3, kept = thin(r.p, must, tol);
+  while (kept.length > room && tol < 200) kept = thin(r.p, must, tol *= 1.4);
+  if (kept.length > room) throw new Error("This route is too long for the watch. Choose a place on the way first.");
+  const far = kept.reduce((m, i) => Math.max(m, Math.abs(r.p[i][0]), Math.abs(r.p[i][1])), 1), unit = Math.max(1, Math.ceil(far * 10 / 32000));
+  const index = new Map(kept.map((k, i) => [k, i]));
+  return Uint8Array.from([0x52, 0x31, {car:0, bike:1, foot:2}[mode], Math.min(255, Math.ceil(tol + unit / 10)),
+    ...signed(Math.round(r.o[1] * 1e7), 4), ...signed(Math.round(r.o[0] * 1e7), 4), ...u16(Math.cos(r.o[1] * RAD) * 32768), ...u16(unit), ...le(Math.round(r.secs), 4),
+    ...u16(kept.length), turns.length, 0,
+    ...kept.flatMap(i => [...signed(Math.round(r.p[i][0] * 10 / unit), 2), ...signed(Math.round(r.p[i][1] * 10 / unit), 2)]),
+    ...turns.flatMap((b, i) => [...u16(index.get(at[i])), ...b]), ...names]);
+}
+
 /* ---- the page ---- */
 const watch = new Watch(), enc = new Encoder();
 let route = null, going = false, demo = null, mode = "car", dest = null, here = null, heading = null, fixAt = 0;
@@ -441,7 +489,7 @@ async function choose(place) {
     if (!r) return;
     route = r; $("results").textContent = "";
     $("summary").textContent = `${place.name}: ${minutes(r.secs)}, ${metres(r.len)}`;
-    $("ready").hidden = false;
+    $("ready").hidden = false; $("sent").textContent = "Needs the Route Nav app open on the watch. The watch follows the route with its own GPS.";
   } catch (e) { $("results").textContent = ""; say(e.message.startsWith("No GPS") ? e.message : "No route found. Check your connection, or try another place."); }
 }
 async function keepAwake() {
@@ -509,8 +557,15 @@ async function sender() {
     if (watch.device && !connecting) {
       try {
         if (!watch.up) await link();
-        await feed();
-        showWatch(open ? "Showing on the watch" : "Watch connected", open ? "" : "On the watch, open Apps, then Vela Nav.", false);
+        if (sendingRoute) { /* the route has the link */ }
+        else if (routeOpen()) {
+          if (!await watch.request(PING, [0])) throw new Error("lost");
+          open = false; needAll = true;
+          showWatch("Route Nav is open on the watch", "", false);
+        } else {
+          await feed();
+          showWatch(open ? "Showing on the watch" : "Watch connected", open ? "" : "On the watch, open Apps, then Route Nav or Vela Nav.", false);
+        }
       } catch (e) {
         watch.up = false; try { watch.device.gatt.disconnect(); } catch {}
         showWatch("Watch connection lost", "Trying again. Keep the watch close.", true);
@@ -520,7 +575,34 @@ async function sender() {
     await sleep(Math.max(100, 1000 - (Date.now() - t)));
   }
 }
-watch.onMessage = m => { if (m[0] === 0x6E && m[1] === 0x31 && m[2] === 0x51) { needAll = true; open = true; } }; // n1Q
+// Route Nav says "r1Q" every 3 s while it is open, and answers a route with "r1K" (saved) or "r1F"
+let routeApp = 0, answer = null, sendingRoute = false;
+const routeOpen = () => Date.now() - routeApp < 9000;
+async function sendRoute() {
+  const note = x => { $("sent").textContent = x; };
+  say("");
+  if (!watch.up) return note("Connect the watch first.");
+  if (!routeOpen()) return note("Open Apps, then Route Nav on the watch. Then tap again.");
+  let file;
+  try { file = packRoute(route, mode); } catch (e) { return note(e.message); }
+  sendingRoute = true; $("sendRoute").disabled = true; answer = null;
+  try {
+    const parts = [[0x72, 0x31, 0x42, ...le(file.length, 2), ...le(crc32(file), 4)]];
+    for (let i = 0; i < file.length; i += 120) parts.push([0x72, 0x31, 0x44, ...le(i, 2), ...file.slice(i, i + 120)]);
+    parts.push([0x72, 0x31, 0x45]);
+    for (let i = 0; i < parts.length; i++) {
+      note(`Sending ${Math.round(100 * i / parts.length)}%`);
+      if (await watch.send(parts[i]) !== "ok" || answer === "failed") throw 0;
+    }
+    for (let i = 0; i < 16 && !answer; i++) await watch.request(PING, [0]).then(() => sleep(250));
+    if (answer !== "saved") throw 0;
+    note("Saved on the watch. You can lock the phone now. Go outdoors and wait for the watch to find GPS.");
+  } catch { note("The route did not arrive. Keep Route Nav open and the watch close, then tap again."); }
+  finally { sendingRoute = false; $("sendRoute").disabled = false; }
+}
+$("sendRoute").onclick = sendRoute;
+watch.onMessage = m => {
+  if (m[0] === 0x72 && m[1] === 0x31) { routeApp = Date.now(); if (m[2] === 0x4B) answer = "saved"; if (m[2] === 0x46) answer = "failed"; return; } if (m[0] === 0x6E && m[1] === 0x31 && m[2] === 0x51) { needAll = true; open = true; } }; // n1Q
 
 setInterval(() => {
   if (!going || !route) return;
@@ -538,7 +620,7 @@ const connect = async all => {
   try {
     if (!watch.device) { await watch.pick(all); }
     await link();
-    showWatch("Watch connected", "On the watch, open Apps, then Vela Nav.", false);
+    showWatch("Watch connected", "On the watch, open Apps, then Route Nav or Vela Nav.", false);
   } catch (e) {
     try { watch.device?.gatt.disconnect(); } catch {}
     watch.device = null; // the next tap picks again

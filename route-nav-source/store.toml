@@ -1,0 +1,4 @@
+name = "Route Nav"
+summary = "Turn-by-turn directions with the watch's own GPS: send a route from the phone once, then lock it"
+version = "0.1.0"
+author = "Route Nav"
