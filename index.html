@@ -1,0 +1,493 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Watch Nav</title>
+<style>
+:root{--bg:#0e1512;--card:#18221e;--line:#2b3a34;--text:#f1f6f3;--soft:#a3b5ac;--go:#3ddba4;--ink:#06281c;--bad:#ff8f80}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:17px/1.4 -apple-system,system-ui,sans-serif;padding:max(16px,env(safe-area-inset-top)) 16px calc(24px + env(safe-area-inset-bottom))}
+main{max-width:520px;margin:0 auto;display:grid;gap:16px}
+h1{font-size:28px;margin:4px 0 0}
+[hidden]{display:none!important}
+section{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;display:grid;gap:12px}
+p{margin:0}.soft{color:var(--soft);font-size:15px}.bad{color:var(--bad)}
+button,input{font:inherit;min-height:50px;border-radius:12px;border:1px solid var(--line);padding:0 16px;width:100%}
+input{background:var(--bg);color:var(--text)}
+button{background:transparent;color:var(--text);font-weight:600}
+button.go{background:var(--go);border-color:var(--go);color:var(--ink)}
+button:disabled{opacity:.5}
+button:focus-visible,input:focus-visible{outline:3px solid var(--go);outline-offset:2px}
+.row{display:flex;gap:8px}
+.row [aria-pressed=true]{border-color:var(--go);color:var(--go)}
+#results{display:grid;gap:0}
+#results button{border:0;border-top:1px solid var(--line);border-radius:0;text-align:left;padding:10px 0;font-weight:400}
+#results small{display:block;color:var(--soft)}
+#dist{font-size:52px;font-weight:700;line-height:1.05;font-variant-numeric:tabular-nums}
+#turn{font-size:22px;font-weight:600}
+a{color:var(--go)}
+</style>
+</head>
+<body>
+<main>
+  <h1>Watch Nav</h1>
+  <section aria-live="polite">
+    <p id="watch">Watch not connected</p>
+    <p id="watchHelp" class="soft">Close Nothing X and FMC Companion first, then connect.</p>
+    <button id="connect" class="go">Connect watch</button>
+  </section>
+  <section id="plan">
+    <form id="search" class="row">
+      <input id="q" type="search" placeholder="Place, coordinates or link" aria-label="Where to" autocomplete="off">
+      <button style="width:auto">Search</button>
+    </form>
+    <div class="row" role="group" aria-label="Travel by">
+      <button class="mode" data-mode="car" aria-pressed="true">Drive</button>
+      <button class="mode" data-mode="bike" aria-pressed="false">Cycle</button>
+      <button class="mode" data-mode="foot" aria-pressed="false">Walk</button>
+    </div>
+    <div id="results"></div>
+    <div id="ready" hidden style="display:grid;gap:12px">
+      <p id="summary"></p>
+      <button id="start" class="go">Start</button>
+      <button id="demo">Try it without moving</button>
+    </div>
+  </section>
+  <section id="guide" hidden>
+    <p id="turn"></p>
+    <p id="dist"></p>
+    <p id="road"></p>
+    <p id="left" class="soft"></p>
+    <button id="stop">Stop</button>
+  </section>
+  <p id="msg" class="bad" role="alert"></p>
+  <p class="soft">Keep this page open with the screen on. It stops when the iPhone locks. Follow the road and its signs first.</p>
+  <p class="soft">Places by <a href="https://photon.komoot.io">Photon</a>, routes by <a href="https://routing.openstreetmap.de/about.html">FOSSGIS OSRM</a>, map data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors. <a href="https://www.openstreetmap.org/fixthemap">Fix the map</a>. Your start and destination go to these services. Bluetooth devices nearby could read the turns sent to the watch.</p>
+</main>
+<script>
+"use strict";
+// Turn-by-turn directions from a Web Bluetooth browser (Bluefy on iPhone) to the Vela Nav app on a CMF Watch Pro 2.
+// Transport: cmf-watch-sdk docs/abi-1.4.md "Writing a host". Messages: Vela Nav proto.rs. Both MIT.
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/* ---- frames ---- */
+const IV = Uint8Array.from([0x50,0x51,0x52,0x53,0x54,0x55,0x56,0x57,0x60,0x61,0x62,0x63,0x64,0x65,0x66,0x5A]);
+const CRC = Uint32Array.from({length:256}, (_, n) => { for (let i = 0; i < 8; i++) n = n & 1 ? 0xEDB88320 ^ (n >>> 1) : n >>> 1; return n >>> 0; });
+const crc32 = d => { let c = ~0; for (const b of d) c = CRC[(c ^ b) & 255] ^ (c >>> 8); return ~c >>> 0; };
+const le = (v, n) => Array.from({length:n}, (_, i) => Math.floor(v / 2 ** (8 * i)) & 255);
+const signed = (v, n) => le(v < 0 ? v + 2 ** (8 * n) : v, n);
+const u16 = v => le(Math.min(65535, Math.max(0, Math.round(v) || 0)), 2);
+const i16 = v => signed(Math.min(32767, Math.max(-32768, Math.trunc(v))), 2);
+const i32 = v => signed(Math.min(2147483647, Math.max(-2147483648, Math.trunc(v))), 4);
+
+async function sealFrame(key, c2, plain) {
+  const body = new Uint8Array(await crypto.subtle.encrypt({name:"AES-CBC", iv:IV}, key, Uint8Array.from([...plain, ...le(crc32(plain), 4)])));
+  return Uint8Array.from([0xF5, body.length >> 8, body.length & 255, 0xFF, 0xFF, 0, 1, 0, 1, c2 >> 8, c2 & 255, ...body]);
+}
+async function openBody(key, body) {
+  if (!body.length || body.length % 16) return null;
+  try {
+    const d = new Uint8Array(await crypto.subtle.decrypt({name:"AES-CBC", iv:IV}, key, body));
+    if (d.length < 4) return null;
+    const plain = d.slice(0, -4), c = le(crc32(plain), 4);
+    return c.every((b, i) => b === d[plain.length + i]) ? plain : null;
+  } catch { return null; } // Nothing X's frames do not open with this key
+}
+class Parser {
+  buf = [];
+  feed(d) {
+    this.buf.push(...d);
+    const out = [];
+    for (;;) {
+      const s = this.buf.indexOf(0xF5);
+      if (s < 0) { this.buf = []; break; }
+      this.buf.splice(0, s);
+      const b = this.buf;
+      if (b.length < 11) break;
+      const c1 = b[3] << 8 | b[4], c2 = b[9] << 8 | b[10];
+      let size = b[1] << 8 | b[2];
+      if (c1 === 0xFFFF && c2 === 0x0048) size -= 4; // the one plain reply that leaves out its CRC
+      if (b.length < 11 + size) break;
+      out.push({c1, c2, body: Uint8Array.from(b.slice(11, 11 + size))});
+      this.buf.splice(0, 11 + size);
+    }
+    return out;
+  }
+}
+
+/* ---- the watch ---- */
+const CMD = 0xFFF0, SHELL = "77d4e67c-2fe2-2334-0d35-9ccd078f529c";
+const SHELL_W = "77d4ff01-2fe2-2334-0d35-9ccd078f529c", SHELL_N = "77d4ff02-2fe2-2334-0d35-9ccd078f529c";
+const MSG = 0x90A5, PING = 0x90A7, EVENT = 0xB0A6;
+const put = async (ch, d) => ch.writeValueWithResponse ? ch.writeValueWithResponse(d) : ch.writeValue(d);
+
+class Watch {
+  device = null; up = false; onMessage = () => {}; onDown = () => {};
+  chain = Promise.resolve();
+
+  async pick() {
+    this.device = await navigator.bluetooth.requestDevice({filters:[{namePrefix:"CMF Watch"}], optionalServices:[CMD, SHELL]});
+    this.device.addEventListener("gattserverdisconnected", () => { this.up = false; this.waiting?.(null); this.onDown(); });
+  }
+  async connect() {
+    this.up = false; this.waiting = null; this.key = null; this.chain = Promise.resolve();
+    this.shell = ""; this.inbound = Promise.resolve();
+    const parser = new Parser();
+    const gatt = await this.device.gatt.connect();
+    const cmd = await gatt.getPrimaryService(CMD), shell = await gatt.getPrimaryService(SHELL);
+    this.w = await cmd.getCharacteristic(0xFFF2);
+    const n = await cmd.getCharacteristic(0xFFF1), sw = await shell.getCharacteristic(SHELL_W), sn = await shell.getCharacteristic(SHELL_N);
+    const bytes = e => { const v = e.target.value; return new Uint8Array(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength)); };
+    // a reconnect may hand back the same objects: `on…` replaces the last handler instead of adding one
+    n.oncharacteristicvaluechanged = e => { for (const f of parser.feed(bytes(e))) this.inbound = this.inbound.then(() => this.got(f)); };
+    sn.oncharacteristicvaluechanged = e => { this.shell += new TextDecoder().decode(bytes(e)); };
+    await n.startNotifications(); await sn.startNotifications();
+
+    let secret;
+    for (let t = 0; t < 3 && !secret; t++) {
+      this.shell = "";
+      await put(sw, new TextEncoder().encode("AT GETSECRET\r\n"));
+      for (let i = 0; i < 60 && !(secret = /GETSECRET:([0-9a-fA-F]{32}),OK/.exec(this.shell)); i++) await sleep(50);
+    }
+    if (!secret) throw new Error("The watch did not answer. Close Nothing X and FMC Companion, then try again.");
+    const raw = Uint8Array.from(secret[1].match(/../g), h => parseInt(h, 16));
+    this.key = await crypto.subtle.importKey("raw", raw, "AES-CBC", false, ["encrypt", "decrypt"]);
+    this.shell = "";
+    if (!await this.request(PING, [0])) throw new Error("The watch answered, but its app loader did not. Check that Vela Nav opens on the watch.");
+    this.up = true;
+  }
+  async got({c1, c2, body}) {
+    if (c1 !== 0xFFFF || !this.key) return;
+    const p = await openBody(this.key, body);
+    if (!p) return;
+    if (c2 === EVENT) this.onMessage(p.slice(2)); // seq, slot, data
+    else if (c2 === this.expect) this.waiting?.(p);
+  }
+  // one request at a time: a reply carries no id
+  request(c2, plain) {
+    const run = async () => {
+      const frame = await sealFrame(this.key, c2, plain);
+      let timer;
+      const reply = new Promise(r => { this.expect = c2 | 0xA000; this.waiting = r; timer = setTimeout(() => r(null), 5000); });
+      try { await put(this.w, frame); return await reply; }
+      finally { clearTimeout(timer); this.waiting = null; }
+    };
+    const p = this.chain.then(run);
+    this.chain = p.catch(() => {});
+    return p;
+  }
+  /** "ok", "closed" (no app open), "busy" (covered by a call) or "lost". */
+  async send(d) {
+    for (let i = 0; i < 12; i++) {
+      const r = await this.request(MSG, [0xFF, ...d]);
+      if (!r) return "lost";
+      if (r[0] === 0) return "ok";
+      if (r[0] === 7) return "closed";
+      if (r[0] !== 8) return "busy";
+      await sleep(40 + 20 * i); // its inbox holds four messages
+    }
+    return "busy";
+  }
+}
+
+/* ---- the route ---- */
+const M = {none:0, straight:1, slightLeft:2, left:3, sharpLeft:4, slightRight:5, right:6, sharpRight:7, keepLeft:8, keepRight:9, uTurn:10, roundabout:11, offRoute:12, arrive:13};
+const NAMES = {1:"Go straight",2:"Slight left",3:"Turn left",4:"Sharp left",5:"Slight right",6:"Turn right",7:"Sharp right",8:"Keep left",9:"Keep right",10:"U-turn",11:"Roundabout",12:"Off route",13:"Arrive"};
+const MOD = {"left":M.left,"right":M.right,"slight left":M.slightLeft,"slight right":M.slightRight,"sharp left":M.sharpLeft,"sharp right":M.sharpRight,"uturn":M.uTurn,"straight":M.straight};
+
+/** OSRM's maneuver as a sign; none for one that needs no telling. */
+function sign({type, modifier = "straight"}) {
+  if (["depart", "arrive", "exit roundabout", "exit rotary", "notification"].includes(type)) return M.none;
+  if (["roundabout", "rotary"].includes(type)) return M.roundabout;
+  if (["fork", "on ramp", "off ramp", "merge"].includes(type)) {
+    if (modifier.includes("left")) return M.keepLeft;
+    if (modifier.includes("right")) return M.keepRight;
+    return M.none;
+  }
+  const m = MOD[modifier] ?? M.straight;
+  return m === M.straight ? M.none : m;
+}
+
+const RAD = Math.PI / 180, EARTH = 6371000;
+class Route {
+  constructor(osrm, name) {
+    const line = osrm.geometry.coordinates;
+    this.o = line[0];
+    this.p = line.map(c => this.xy(c[1], c[0]));
+    this.cum = [0];
+    for (let i = 1; i < this.p.length; i++) this.cum.push(this.cum[i - 1] + Math.hypot(this.p[i][0] - this.p[i - 1][0], this.p[i][1] - this.p[i - 1][1]));
+    this.len = this.cum.at(-1); this.secs = osrm.duration; this.name = name;
+    // step lengths are the router's own; fitted to the line as measured here
+    const k = osrm.distance ? this.len / osrm.distance : 1;
+    this.turns = []; let at = 0;
+    for (const s of osrm.legs.flatMap(l => l.steps)) {
+      const m = sign(s.maneuver);
+      if (m !== M.none) this.turns.push({at: at * k, m, road: (m === M.roundabout && s.maneuver.exit ? `Exit ${s.maneuver.exit}  ` : "") + (s.name || s.ref || "")});
+      at += s.distance;
+    }
+    this.turns.push({at: this.len, m: M.arrive, road: name});
+    // the watch keeps 512 points
+    const n = this.p.length, max = 500;
+    this.kept = n <= max ? this.p.map((_, i) => i) : Array.from({length:max}, (_, i) => Math.round(i * (n - 1) / (max - 1)));
+    this.along = 0; this.stray = 0; this.arrived = false; this.pos = this.p[0];
+  }
+  xy(lat, lon) { return [(lon - this.o[0]) * RAD * EARTH * Math.cos(this.o[1] * RAD), (lat - this.o[1]) * RAD * EARTH]; }
+  at(s) {
+    s = Math.min(this.len, Math.max(0, s));
+    let i = 1; while (i < this.p.length - 1 && this.cum[i] < s) i++;
+    const a = this.p[i - 1], b = this.p[i], d = this.cum[i] - this.cum[i - 1], f = d ? (s - this.cum[i - 1]) / d : 0;
+    return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f];
+  }
+  nearest(q, from, to) {
+    let best = {off: Infinity, s: 0};
+    for (let i = 1; i < this.p.length; i++) {
+      if (this.cum[i] < from || this.cum[i - 1] > to) continue;
+      const a = this.p[i - 1], b = this.p[i], dx = b[0] - a[0], dy = b[1] - a[1], l2 = dx * dx + dy * dy;
+      const f = l2 ? Math.min(1, Math.max(0, ((q[0] - a[0]) * dx + (q[1] - a[1]) * dy) / l2)) : 0;
+      const off = Math.hypot(q[0] - a[0] - dx * f, q[1] - a[1] - dy * f);
+      if (off < best.off) best = {off, s: this.cum[i - 1] + f * (this.cum[i] - this.cum[i - 1])};
+    }
+    return best;
+  }
+  move(lat, lon, acc) {
+    if (this.arrived || acc > 100) return;
+    this.pos = this.xy(lat, lon);
+    const allow = 30 + acc;
+    let hit = this.nearest(this.pos, this.along - 50, this.along + 400); // no jumps where a route passes itself
+    if (hit.off > allow) hit = this.nearest(this.pos, 0, Infinity);
+    if (hit.off > allow) { this.stray++; return; }
+    this.stray = 0;
+    if (hit.s > this.along || this.along - hit.s > 30) this.along = hit.s;
+    if (this.len - this.along < 25) { this.arrived = true; this.along = this.len; }
+  }
+  get lost() { return this.stray >= 4; }
+  state(heading) {
+    const left = this.len - this.along, i = this.turns.findIndex(t => t.at > this.along + 1);
+    const t = this.turns[i < 0 ? this.turns.length - 1 : i], after = i < 0 ? null : this.turns[i + 1];
+    const a = this.at(this.along - 5), b = this.at(this.along + 5);
+    const course = Number.isFinite(heading) && heading >= 0 ? heading : (Math.atan2(b[0] - a[0], b[1] - a[1]) / RAD + 360) % 360;
+    let ahead = this.kept.findIndex(k => this.cum[k] > this.along);
+    if (ahead < 0) ahead = this.kept.length - 1;
+    return {arrived: this.arrived, m: this.lost ? M.offRoute : t.m, dist: this.lost ? 0 : Math.max(0, t.at - this.along), road: this.lost ? "" : t.road,
+      after: after && !this.lost ? after.m : M.none, afterDist: after ? after.at - t.at : 0,
+      left, secs: this.secs * left / this.len, pos: this.pos, course, ahead};
+  }
+}
+
+/* ---- Vela Nav's messages ---- */
+// its font has plain Latin letters
+const latin = s => s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^\x20-\x7e]/g, "").trim();
+class Encoder {
+  seq = 0; id = 0; tag = 0;
+  msg(kind, body) { const m = [0x6E, 0x31, kind.charCodeAt(0), this.seq, ...body]; this.seq = this.seq + 1 & 255; return m; }
+  state(s, snapshot) {
+    const snap = snapshot ? 64 : 0;
+    if (!s) return this.msg("S", [32 | snap, ...Array(23).fill(0)]);
+    const flags = 1 | (s.arrived ? 2 : 0) | 16 | 32 | snap;
+    return this.msg("S", [flags, s.arrived ? M.arrive : s.m, ...u16(s.dist), s.after, ...u16(s.afterDist), ...u16(s.left / 10), ...u16(s.secs), 0,
+      ...i32(s.pos[0]), ...i32(s.pos[1]), ...u16(Math.floor(s.course / 360 * 65536) & 65535), ...u16(s.ahead)]);
+  }
+  text(t) { return this.msg("T", new TextEncoder().encode(latin(t).slice(0, 100))); }
+  places() { return this.msg("P", [0, 0]); }
+  line(r) {
+    const pts = r.kept.map(i => r.p[i]), far = pts.reduce((m, p) => Math.max(m, Math.abs(p[0]), Math.abs(p[1])), 0);
+    const scale = Math.min(255, Math.floor(far / 32000) + 1), id = this.id = this.id + 1 & 255, tag = this.tag = this.tag + 1 & 65535;
+    const out = [this.msg("B", [id, ...u16(pts.length), scale, ...u16(tag)])];
+    for (let i = 0; i < pts.length; i += 30) {
+      const c = pts.slice(i, i + 30);
+      out.push(this.msg("R", [id, ...u16(i), c.length, ...c.flatMap(p => [...i16(p[0] / scale), ...i16(p[1] / scale)])]));
+    }
+    out.push(this.msg("E", [id, ...u16(pts.length)]));
+    return out;
+  }
+}
+
+/* ---- the page ---- */
+const watch = new Watch(), enc = new Encoder();
+let route = null, going = false, demo = null, mode = "car", dest = null, here = null, heading = null, fixAt = 0;
+let needAll = true, roadSent = null, open = false, connecting = false, rerouteAt = 0, gps = null, planNo = 0;
+
+const say = t => { $("msg").textContent = t || ""; };
+const metres = m => m < 995 ? `${m < 10 ? Math.round(m) : Math.round(m / 10) * 10} m` : `${(m / 1000).toFixed(m < 9950 ? 1 : 0)} km`;
+const minutes = s => { const m = Math.ceil(s / 60); return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`; };
+
+function showWatch(text, help, button) {
+  if ($("watch").textContent !== text) $("watch").textContent = text;
+  $("watchHelp").textContent = help || ""; $("watchHelp").hidden = !help;
+  $("connect").hidden = !button;
+}
+function watchGPS() {
+  if (gps !== null || !navigator.geolocation) return;
+  gps = navigator.geolocation.watchPosition(p => {
+    here = p.coords; fixAt = Date.now();
+    if (going && !demo && route) { heading = here.heading; route.move(here.latitude, here.longitude, here.accuracy); }
+  }, e => { if (e.code === 1) { navigator.geolocation.clearWatch(gps); gps = null; say("Allow location for this browser in iPhone Settings, then try again."); } },
+  {enableHighAccuracy:true, maximumAge:1000, timeout:20000});
+}
+async function firstFix() {
+  watchGPS();
+  for (let i = 0; i < 100 && !here; i++) await sleep(200);
+  if (!here) throw new Error("No GPS position yet. Allow location, go near a window and try again.");
+}
+async function getJSON(url) {
+  const stop = new AbortController(), t = setTimeout(() => stop.abort(), 15000);
+  try { const r = await fetch(url, {signal: stop.signal}); if (!r.ok) throw new Error(`HTTP ${r.status}`); return await r.json(); }
+  finally { clearTimeout(t); }
+}
+/** Coordinates typed, or inside a full Google or Apple Maps link. */
+function coordinates(t) {
+  // Apple Maps copies 12.97160° N, 77.59460° E
+  const deg = /(\d{1,3}(?:\.\d+)?)\s*°\s*([NS])[,\s]+(\d{1,3}(?:\.\d+)?)\s*°\s*([EW])/i.exec(t);
+  if (deg) return {lat: deg[1] * (/s/i.test(deg[2]) ? -1 : 1), lon: deg[3] * (/w/i.test(deg[4]) ? -1 : 1), name: "Destination"};
+  const n = "(-?\\d{1,3}\\.\\d+)";
+  for (const re of [`!3d${n}!4d${n}`, `[?&](?:q|ll|daddr|query|destination|coordinate)=${n}(?:,|%2C)${n}`, `@${n},${n}`, `^\\s*${n}\\s*,\\s*${n}\\s*$`]) {
+    const m = new RegExp(re, "i").exec(t);
+    if (m && Math.abs(m[1]) <= 90 && Math.abs(m[2]) <= 180) return {lat: +m[1], lon: +m[2], name: "Destination"};
+  }
+  return null;
+}
+async function search(text) {
+  const point = coordinates(text);
+  if (point) return choose(point);
+  if (/^https?:/i.test(text)) return say("This link has no coordinates in it. Search for the place by name instead.");
+  $("results").textContent = "Searching"; $("ready").hidden = true; say("");
+  try {
+    const bias = here ? `&lat=${here.latitude.toFixed(2)}&lon=${here.longitude.toFixed(2)}` : "";
+    const found = (await getJSON(`https://photon.komoot.io/api/?limit=8&lang=en${bias}&q=${encodeURIComponent(text)}`)).features;
+    $("results").textContent = found.length ? "" : "No places found. Try adding the area or city.";
+    for (const f of found) {
+      const p = f.properties, b = document.createElement("button"), s = document.createElement("small");
+      const name = p.name || [p.housenumber, p.street].filter(Boolean).join(" ") || "Unnamed place";
+      b.append(name, s); s.textContent = [p.street, p.district, p.city, p.state].filter((x, i, a) => x && x !== name && a.indexOf(x) === i).join(", ");
+      b.onclick = () => choose({lat: f.geometry.coordinates[1], lon: f.geometry.coordinates[0], name});
+      $("results").append(b);
+    }
+  } catch { $("results").textContent = ""; say("Search did not work. Check your connection and try again."); }
+}
+async function plan() {
+  const no = ++planNo, to = dest;
+  const from = `${here.longitude.toFixed(6)},${here.latitude.toFixed(6)};${to.lon.toFixed(6)},${to.lat.toFixed(6)}?overview=full&geometries=geojson&steps=true`;
+  const profile = {car:"driving", bike:"bike", foot:"foot"}[mode];
+  const d = await getJSON(`https://routing.openstreetmap.de/routed-${mode}/route/v1/${profile}/${from}`);
+  if (no !== planNo) return null;
+  if (d.code !== "Ok" || d.routes[0].geometry.coordinates.length < 2) throw new Error("No route");
+  return new Route(d.routes[0], to.name);
+}
+async function choose(place) {
+  dest = place; $("results").textContent = "Finding a route"; $("ready").hidden = true; say("");
+  try {
+    await firstFix();
+    const r = await plan();
+    if (!r) return;
+    route = r; $("results").textContent = "";
+    $("summary").textContent = `${place.name}: ${minutes(r.secs)}, ${metres(r.len)}`;
+    $("ready").hidden = false;
+  } catch (e) { $("results").textContent = ""; say(e.message.startsWith("No GPS") ? e.message : "No route found. Check your connection, or try another place."); }
+}
+async function keepAwake() {
+  try { navigator.bluetooth?.setScreenDimEnabled?.(true); } catch {} // Bluefy's own switch
+  try { await navigator.wakeLock?.request("screen"); } catch {}
+}
+function begin(pretend) {
+  say("");
+  demo = pretend ? {at: 0} : null; going = true; needAll = true; heading = null;
+  $("plan").hidden = true; $("guide").hidden = false;
+  keepAwake(); draw();
+}
+function finish() {
+  planNo++; going = false; demo = null; route = null; dest = null; needAll = true;
+  $("plan").hidden = false; $("guide").hidden = true; $("ready").hidden = true; $("q").value = "";
+}
+function draw() {
+  if (!going || !route) return;
+  const s = route.state(heading), old = !demo && Date.now() - fixAt > 10000;
+  $("turn").textContent = s.arrived ? "Arrived" : route.lost ? "Off route, finding a new way" : NAMES[s.m];
+  $("dist").textContent = s.arrived || route.lost ? "" : metres(s.dist);
+  $("road").textContent = s.arrived ? route.name : s.road;
+  $("left").textContent = s.arrived ? "" : `${minutes(s.secs)}, ${metres(s.left)} left${old ? ". Waiting for GPS" : ""}${demo ? ". Demo" : ""}`;
+}
+async function reroute() {
+  if (demo || Date.now() - rerouteAt < 15000) return;
+  rerouteAt = Date.now();
+  try { const r = await plan(); if (r && going) { route = r; needAll = true; } } catch {} // offline: again in 15 s
+}
+
+/* what the watch is owed: everything after it asks or the route changes, else the newest state */
+async function feed() {
+  const r = going ? route : null, s = r && r.state(heading), all = needAll;
+  const batch = [];
+  if (all) { batch.push(enc.places()); if (r) batch.push(...enc.line(r)); }
+  const road = s ? (s.arrived ? r.name : s.road) : "";
+  if (all || road !== roadSent) batch.push(enc.text(road));
+  batch.push(enc.state(s, all));
+  needAll = false;
+  for (const m of batch) {
+    const res = await watch.send(m);
+    if (res !== "ok") { needAll = true; open = open && res === "busy"; if (res === "lost") throw new Error("lost"); return; }
+  }
+  roadSent = road; open = true;
+}
+async function link() {
+  connecting = true;
+  showWatch("Connecting to the watch", "This can take a few seconds.", false);
+  try { await watch.connect(); needAll = true; open = false; }
+  finally { connecting = false; }
+}
+async function sender() {
+  for (;;) {
+    const t = Date.now();
+    if (watch.device && !connecting) {
+      try {
+        if (!watch.up) await link();
+        await feed();
+        showWatch(open ? "Showing on the watch" : "Watch connected", open ? "" : "On the watch, open Apps, then Vela Nav.", false);
+      } catch (e) {
+        watch.up = false; try { watch.device.gatt.disconnect(); } catch {}
+        showWatch("Watch connection lost", "Trying again. Keep the watch close.", true);
+        await sleep(3000);
+      }
+    }
+    await sleep(Math.max(100, 1000 - (Date.now() - t)));
+  }
+}
+watch.onMessage = m => { if (m[0] === 0x6E && m[1] === 0x31 && m[2] === 0x51) { needAll = true; open = true; } }; // n1Q
+
+setInterval(() => {
+  if (!going || !route) return;
+  if (demo) {
+    demo.at += {car:12, bike:6, foot:3}[mode];
+    const p = route.at(demo.at);
+    route.pos = p; route.along = Math.min(demo.at, route.len); route.arrived = route.len - route.along < 25;
+  } else if (route.lost) reroute();
+  draw();
+}, 1000);
+
+$("connect").onclick = async () => {
+  say("");
+  if (!navigator.bluetooth) return say("This browser cannot use Bluetooth. Open this page in the Bluefy app.");
+  try {
+    if (!watch.device) { await watch.pick(); }
+    await link();
+    showWatch("Watch connected", "On the watch, open Apps, then Vela Nav.", false);
+  } catch (e) {
+    try { watch.device?.gatt.disconnect(); } catch {}
+    watch.device = null; // the next tap picks again
+    showWatch("Watch not connected", "Close Nothing X and FMC Companion first, then connect.", true);
+    if (e.name !== "NotFoundError") say(e.message || "Could not connect.");
+  }
+};
+$("search").onsubmit = e => { e.preventDefault(); const q = $("q").value.trim(); $("q").blur(); watchGPS(); if (q) search(q); };
+document.querySelectorAll(".mode").forEach(b => b.onclick = () => {
+  mode = b.dataset.mode; document.querySelectorAll(".mode").forEach(x => x.setAttribute("aria-pressed", x === b));
+  if (dest) choose(dest);
+});
+$("start").onclick = () => begin(false);
+$("demo").onclick = () => begin(true);
+$("stop").onclick = finish;
+document.addEventListener("visibilitychange", () => { if (!document.hidden && going) keepAwake(); });
+sender();
+</script>
+</body>
+</html>
