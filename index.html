@@ -39,7 +39,7 @@ a{color:var(--go)}
   </section>
   <section id="plan">
     <form id="search" class="row">
-      <input id="q" type="search" placeholder="Place, coordinates or link" aria-label="Where to" autocomplete="off">
+      <input id="q" type="search" placeholder="Where to?" aria-label="Where to" autocomplete="off">
       <button style="width:auto">Search</button>
     </form>
     <div class="row" role="group" aria-label="Travel by">
@@ -62,7 +62,7 @@ a{color:var(--go)}
     <button id="stop">Stop</button>
   </section>
   <p id="msg" class="bad" role="alert"></p>
-  <p class="soft">Keep this page open with the screen on. It stops when the iPhone locks. Follow the road and its signs first.</p>
+  <p class="soft">Version 2. Keep this page open with the screen on. It stops when the iPhone locks. Follow the road and its signs first.</p>
   <p class="soft">Places by <a href="https://photon.komoot.io">Photon</a>, routes by <a href="https://routing.openstreetmap.de/about.html">FOSSGIS OSRM</a>, map data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors. <a href="https://www.openstreetmap.org/fixthemap">Fix the map</a>. Your start and destination go to these services. Bluetooth devices nearby could read the turns sent to the watch.</p>
 </main>
 <script>
@@ -118,38 +118,90 @@ class Parser {
 }
 
 /* ---- the watch ---- */
-const CMD = 0xFFF0, SHELL = "77d4e67c-2fe2-2334-0d35-9ccd078f529c";
+// Bluefy takes full 128-bit ids only: a number in the list fails the whole request
+const long = s => `0000${s}-0000-1000-8000-00805f9b34fb`;
+const CMD = long("fff0"), CMD_N = long("fff1"), CMD_W = long("fff2");
+const SHELLS = ["77d4e67c-2fe2-2334-0d35-9ccd078f529c", "77d4ff00-2fe2-2334-0d35-9ccd078f529c"];
+const DATAS = ["02f00000-0000-0000-0000-00000000ffe0", "02f00000-0000-0000-0000-00000000fe00"], DATA_N = "02f00000-0000-0000-0000-00000000ffe2";
 const SHELL_W = "77d4ff01-2fe2-2334-0d35-9ccd078f529c", SHELL_N = "77d4ff02-2fe2-2334-0d35-9ccd078f529c";
 const MSG = 0x90A5, PING = 0x90A7, EVENT = 0xB0A6;
 const put = async (ch, d) => ch.writeValueWithResponse ? ch.writeValueWithResponse(d) : ch.writeValue(d);
+
+/** Bluefy rejects with strings, numbers and bare objects too. */
+function reason(e) {
+  if (e && typeof e === "object") {
+    for (const k of ["message", "localizedDescription", "description", "error", "code", "name"]) if (["string", "number"].includes(typeof e[k]) && `${e[k]}`.trim()) return `${e[k]}`;
+    return "no details given";
+  }
+  return `${e ?? "no details given"}`;
+}
+const cancelled = e => e?.name === "NotFoundError" || /cancel/i.test(reason(e));
+/** Names the step in what it throws, and ends one that never answers. */
+async function step(name, work, ms = 15000) {
+  let timer;
+  try { return await Promise.race([work(), new Promise((_, no) => { timer = setTimeout(() => no("no answer"), ms); })]); }
+  catch (e) { throw new Error(`${name}: ${reason(e)}`); }
+  finally { clearTimeout(timer); }
+}
 
 class Watch {
   device = null; up = false; onMessage = () => {}; onDown = () => {};
   chain = Promise.resolve();
 
   async pick() {
-    this.device = await navigator.bluetooth.requestDevice({filters:[{namePrefix:"CMF Watch"}], optionalServices:[CMD, SHELL]});
-    this.device.addEventListener("gattserverdisconnected", () => { this.up = false; this.waiting?.(null); this.onDown(); });
+    const optionalServices = [CMD, ...SHELLS, ...DATAS];
+    let d;
+    try { d = await navigator.bluetooth.requestDevice({filters:[{namePrefix:"CMF Watch"}], optionalServices}); }
+    catch (e) {
+      if (cancelled(e)) throw e;
+      try { d = await navigator.bluetooth.requestDevice({acceptAllDevices:true, optionalServices}); }
+      catch (e2) { throw cancelled(e2) ? e2 : new Error(`Opening the watch list: ${reason(e2)}`); }
+    }
+    d.addEventListener("gattserverdisconnected", () => { if (d !== this.device) return; this.up = false; this.waiting?.(null); this.onDown(); });
+    this.device = d;
   }
+  /** One listener a characteristic, however often a reconnect hands back the same object. */
+  listen(ch, f) {
+    const old = this.heard.get(ch);
+    if (old) ch.removeEventListener("characteristicvaluechanged", old);
+    const g = e => { const v = e.target?.value ?? ch.value; if (v) f(new Uint8Array(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength))); };
+    this.heard.set(ch, g);
+    ch.addEventListener("characteristicvaluechanged", g);
+  }
+  heard = new Map();
   async connect() {
     this.up = false; this.waiting = null; this.key = null; this.chain = Promise.resolve();
     this.shell = ""; this.inbound = Promise.resolve();
-    const parser = new Parser();
-    const gatt = await this.device.gatt.connect();
-    const cmd = await gatt.getPrimaryService(CMD), shell = await gatt.getPrimaryService(SHELL);
-    this.w = await cmd.getCharacteristic(0xFFF2);
-    const n = await cmd.getCharacteristic(0xFFF1), sw = await shell.getCharacteristic(SHELL_W), sn = await shell.getCharacteristic(SHELL_N);
-    const bytes = e => { const v = e.target.value; return new Uint8Array(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength)); };
-    // a reconnect may hand back the same objects: `on…` replaces the last handler instead of adding one
-    n.oncharacteristicvaluechanged = e => { for (const f of parser.feed(bytes(e))) this.inbound = this.inbound.then(() => this.got(f)); };
-    sn.oncharacteristicvaluechanged = e => { this.shell += new TextDecoder().decode(bytes(e)); };
-    await n.startNotifications(); await sn.startNotifications();
+    const parser = new Parser(), text = new TextDecoder();
+    const gatt = await step("Connecting", () => this.device.gatt.connect(), 20000);
+    await sleep(400); // iOS is still finding the services
+    const services = new Map();
+    /** A characteristic, from the first of these services that has it. */
+    const find = async (name, places, id) => {
+      let miss;
+      for (const s of places) try {
+        if (!services.has(s)) services.set(s, await step(name, () => gatt.getPrimaryService(s)));
+        return await step(name, () => services.get(s).getCharacteristic(id));
+      } catch (e) { miss = e; }
+      throw miss;
+    };
+    this.w = await find("Finding the send channel", [CMD], CMD_W);
+    const n = await find("Finding the reply channel", [CMD], CMD_N);
+    const sw = await find("Finding the key channel", SHELLS, SHELL_W), sn = await find("Finding the key reply", SHELLS, SHELL_N);
+    const data = await find("Finding the third channel", DATAS, DATA_N);
+    this.listen(n, d => { for (const f of parser.feed(d)) this.inbound = this.inbound.then(() => this.got(f)); });
+    this.listen(sn, d => { this.shell += text.decode(d); });
+    await step("Listening to the watch", () => n.startNotifications());
+    await step("Listening for the key", () => sn.startNotifications());
+    // the watch takes the third subscription as "phone ready": the key channel is silent before it
+    await step("Opening the third channel", () => data.startNotifications());
+    await sleep(700);
 
     let secret;
     for (let t = 0; t < 3 && !secret; t++) {
       this.shell = "";
-      await put(sw, new TextEncoder().encode("AT GETSECRET\r\n"));
-      for (let i = 0; i < 60 && !(secret = /GETSECRET:([0-9a-fA-F]{32}),OK/.exec(this.shell)); i++) await sleep(50);
+      await step("Asking for the key", () => put(sw, new TextEncoder().encode("AT GETSECRET\r\n")));
+      for (let i = 0; i < 100 && !(secret = /GETSECRET:([0-9a-fA-F]{32}),OK/.exec(this.shell)); i++) await sleep(50);
     }
     if (!secret) throw new Error("The watch did not answer. Close Nothing X and FMC Companion, then try again.");
     const raw = Uint8Array.from(secret[1].match(/../g), h => parseInt(h, 16));
@@ -475,7 +527,7 @@ $("connect").onclick = async () => {
     try { watch.device?.gatt.disconnect(); } catch {}
     watch.device = null; // the next tap picks again
     showWatch("Watch not connected", "Close Nothing X and FMC Companion first, then connect.", true);
-    if (e.name !== "NotFoundError") say(e.message || "Could not connect.");
+    if (!cancelled(e)) say(`Could not connect. ${reason(e)}`);
   }
 };
 $("search").onsubmit = e => { e.preventDefault(); const q = $("q").value.trim(); $("q").blur(); watchGPS(); if (q) search(q); };
